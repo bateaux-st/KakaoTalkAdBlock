@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"kakaotalkadblock/internal/beta"
 	"kakaotalkadblock/internal/win/winapi"
 )
 
@@ -28,7 +29,9 @@ var winEventCallback = syscall.NewCallback(func(_, event, hwnd, idObject, _, _, 
 	if hwnd == 0 || int32(idObject) != winapi.ObjidWindow {
 		return 0
 	}
-	if uint32(event) != winapi.EventObjectLocationchange {
+	if uint32(event) == winapi.EventObjectLocationchange {
+		beta.SnapLiveBottom(windows.HWND(hwnd))
+	} else {
 		discoveryDirty.Store(true)
 	}
 	select {

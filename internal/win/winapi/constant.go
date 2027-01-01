@@ -9,8 +9,10 @@ const (
 	SwpNoactivate   = 0x0010
 	SwpFramechanged = 0x0020
 
-	SwHide = 0
+	SwHide   = 0
+	SwShowNA = 8
 
+	WsChild              = 0x40000000
 	DwmFrameWindowStyles = 0x00C40000
 	WindowStateStyles    = 0x21000000
 
@@ -24,4 +26,9 @@ const (
 	EventObjectLocationchange = 0x800B
 	EventObjectNamechange     = 0x800C
 	ObjidWindow               = 0
+
+	MonitorDefaulttonearest = 0x00000002
+	VkLbutton               = 0x01
+	VkRbutton               = 0x02
+	SmSwapbutton            = 23
 )
