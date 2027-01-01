@@ -8,6 +8,7 @@ const (
 	SwpNozorder     = 0x0004
 	SwpNoactivate   = 0x0010
 	SwpFramechanged = 0x0020
+	SwpHidewindow   = 0x0080
 
 	SwHide   = 0
 	SwShowNA = 8
@@ -22,6 +23,7 @@ const (
 
 	WineventOutofcontext      = 0x0000
 	EventObjectCreate         = 0x8000
+	EventObjectShow           = 0x8002
 	EventObjectHide           = 0x8003
 	EventObjectLocationchange = 0x800B
 	EventObjectNamechange     = 0x800C
