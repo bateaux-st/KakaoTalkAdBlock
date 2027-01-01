@@ -55,6 +55,7 @@ type snapTarget struct {
 	clipGeometry
 	source                cropSource
 	dwmMarginsUnavailable bool
+	hookManaged           bool
 	regionDirty           bool // overlapping writes with different dimensions
 }
 
@@ -64,6 +65,7 @@ type windowClip struct {
 	originalCorner        int32
 	fallbackActive        bool
 	dwmMarginsUnavailable bool
+	hookManaged           bool
 	appliedWidth          int32
 	appliedHeight         int32
 	appliedCropHeight     int32
@@ -123,6 +125,7 @@ func TrackWindow(handle windows.HWND, className string, parentHandle windows.HWN
 	} else {
 		delete(mainWindowHandleMap, handle)
 		delete(windowClipMap, handle)
+		detachInProcessHook(handle)
 		clearSnapTarget(handle)
 		ownedWindowHandleMap[handle] = parentHandle
 	}
@@ -145,6 +148,7 @@ func RemoveAds() (refreshPending bool) {
 		if !winapi.IsWindow(mainWindow) {
 			delete(mainWindowHandleMap, mainWindow)
 			delete(windowClipMap, mainWindow)
+			detachInProcessHook(mainWindow)
 			clearSnapTarget(mainWindow)
 			continue
 		}
@@ -305,6 +309,27 @@ func clipWindowForAd(mainWindow, adWindow windows.HWND) {
 		clearSnapTarget(mainWindow)
 		return
 	}
+
+	// hookManaged이면 DLL이 클리핑과 하단 크기 조절을 맡는다. 드래그 중 SnapLiveBottom은
+	// Go에서 계속 실행되므로 잘린 뒤의 높이와 측정값을 snapTargetMap에 게시한다.
+	if attached, _ := trySyncInProcessHook(mainWindow, adWindow, &clip); attached {
+		zoomed := winapi.IsZoomed(mainWindow)
+		geometry := clipGeometry{visibleHeight, mainWidth, mainHeight, currentDpi, zoomed}
+		clip.hookManaged = true
+		clip.appliedWidth = mainWidth
+		clip.appliedHeight = mainHeight
+		clip.appliedCropHeight = cropHeight
+		clip.appliedDpi = currentDpi
+		clip.appliedZoomed = zoomed
+		clip.refreshTicks = 0
+		publishSnapTarget(mainWindow, previous, snapTarget{
+			clipGeometry: geometry, source: clip.cropSource, hookManaged: true,
+		}, false)
+		updateBottomSnap(mainWindow, &mainRect, visibleHeight, currentDpi, !known, &clip)
+		windowClipMap[mainWindow] = clip
+		return
+	}
+	clip.hookManaged = false
 
 	if adVisible {
 		collapseAdWindow(adWindow)
@@ -620,11 +645,15 @@ func HandleLiveLocationChange(hwnd windows.HWND) {
 		return
 	}
 	geometry := clipGeometry{height - crop, width, height, dpi, zoomed}
-	if !geometry.applyRegion(hwnd) {
-		return
-	}
-	if !target.dwmMarginsUnavailable && !zoomed {
-		setDwmBorderMargins(hwnd, crop)
+	// DLL이 설정한 region과 여백을 덮어쓰지 않도록 창 변경만 건너뛴다.
+	// 아래의 스냅 좌표 갱신은 크기나 DPI가 바뀐 직후에도 필요하다.
+	if !target.hookManaged {
+		if !geometry.applyRegion(hwnd) {
+			return
+		}
+		if !target.dwmMarginsUnavailable && !zoomed {
+			setDwmBorderMargins(hwnd, crop)
+		}
 	}
 	snapMu.Lock()
 	if current, exists := snapTargetMap[hwnd]; exists {
@@ -851,13 +880,19 @@ func collapseAdWindow(adWindow windows.HWND) {
 func clearWindowClip(mainWindow windows.HWND) {
 	clearSnapTarget(mainWindow)
 	if !winapi.IsWindow(mainWindow) {
+		detachInProcessHook(mainWindow)
 		return
 	}
 	clip, known := windowClipMap[mainWindow]
-	clip.restoreFallbackFrame(mainWindow)
-	winapi.SetWindowRgn(mainWindow, 0, true)
-	if !clip.dwmMarginsUnavailable {
-		setDwmBorderMargins(mainWindow, 0)
+	// DLL이 관리한 창은 CMD_DETACH에서 프레임과 광고를 복원한다. Go는 위치만 보정한다.
+	if clip.hookManaged {
+		detachInProcessHook(mainWindow)
+	} else {
+		clip.restoreFallbackFrame(mainWindow)
+		winapi.SetWindowRgn(mainWindow, 0, true)
+		if !clip.dwmMarginsUnavailable {
+			setDwmBorderMargins(mainWindow, 0)
+		}
 	}
 	if known && clip.appliedCropHeight > 0 && !winapi.IsZoomed(mainWindow) {
 		var mainRect winapi.Rect
@@ -875,11 +910,13 @@ func clearWindowClip(mainWindow windows.HWND) {
 			}
 		}
 	}
-	if known && clip.adWindow != 0 && clip.adHeight > 0 {
-		restoreAdWindow(mainWindow, clip)
+	if !clip.hookManaged {
+		if known && clip.adWindow != 0 && clip.adHeight > 0 {
+			restoreAdWindow(mainWindow, clip)
+		}
+		winapi.RefreshWindowFrame(mainWindow)
+		winapi.RedrawWindow(mainWindow)
 	}
-	winapi.RefreshWindowFrame(mainWindow)
-	winapi.RedrawWindow(mainWindow)
 }
 
 // restoreAdWindow places the collapsed ad window back along the bottom of

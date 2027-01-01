@@ -5,3 +5,5 @@
 *.exe~
 .tasks/
 build/
+hook/target/
+*.dll
