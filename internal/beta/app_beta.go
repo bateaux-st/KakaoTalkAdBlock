@@ -87,6 +87,7 @@ var mutex = &sync.Mutex{}
 var snapMu = &sync.RWMutex{}
 var snapTargetMap = make(map[windows.HWND]snapTarget)
 var liveAdOwners = make(map[windows.HWND]windows.HWND)
+var moveSizeWindows = make(map[windows.HWND]struct{})
 var mainWindowHandleMap = make(map[windows.HWND]struct{})
 var ownedWindowHandleMap = make(map[windows.HWND]windows.HWND)
 var windowClipMap = make(map[windows.HWND]windowClip)
@@ -147,7 +148,7 @@ func RemoveAds() (refreshPending bool) {
 			clearSnapTarget(mainWindow)
 			continue
 		}
-		if !winapi.IsWindowVisible(mainWindow) {
+		if InMoveSize(mainWindow) || !winapi.IsWindowVisible(mainWindow) {
 			continue
 		}
 		hideAds(mainWindow)
@@ -475,6 +476,8 @@ func (g clipGeometry) applyRegion(hwnd windows.HWND) bool {
 	if region == 0 {
 		return false
 	}
+	// Growing the region after WM_SIZE can expose unpainted pixels. Let
+	// Windows invalidate the strip even during an interactive resize.
 	if !winapi.SetWindowRgn(hwnd, region, true) {
 		winapi.DeleteObject(region)
 		return false
@@ -510,7 +513,47 @@ func clearSnapTarget(mainWindow windows.HWND) {
 		delete(liveAdOwners, ad)
 	}
 	delete(snapTargetMap, mainWindow)
+	delete(moveSizeWindows, mainWindow)
 	snapMu.Unlock()
+}
+
+// SetMoveSize only defers full passes for windows with an active live clip.
+// Other windows, including legacy KakaoTalk, still need normal discovery.
+func SetMoveSize(hwnd windows.HWND, active bool) bool {
+	snapMu.Lock()
+	defer snapMu.Unlock()
+	_, moving := moveSizeWindows[hwnd]
+	if moving == active {
+		return false
+	}
+	if active {
+		if _, tracked := snapTargetMap[hwnd]; !tracked {
+			return false
+		}
+		moveSizeWindows[hwnd] = struct{}{}
+	} else {
+		delete(moveSizeWindows, hwnd)
+	}
+	return true
+}
+
+func InMoveSize(hwnd windows.HWND) bool {
+	snapMu.RLock()
+	_, moving := moveSizeWindows[hwnd]
+	snapMu.RUnlock()
+	return moving
+}
+
+// RecoverMoveSize handles a dropped MOVESIZEEND at the regular process poll.
+func RecoverMoveSize() bool {
+	if isPrimaryMouseButtonDown() {
+		return false
+	}
+	snapMu.Lock()
+	recovered := len(moveSizeWindows) != 0
+	clear(moveSizeWindows)
+	snapMu.Unlock()
+	return recovered
 }
 
 // HandleLiveAdShow runs on the Per-Monitor V2 WinEvent thread.
