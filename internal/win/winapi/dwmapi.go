@@ -10,6 +10,7 @@ import (
 
 const (
 	dwmwaNcRenderingPolicy           = 2
+	dwmwaExtendedFrameBounds         = 9
 	dwmwaWindowCornerPreference      = 33
 	dwmwaBorderColor                 = 34
 	dwmwaVisibleFrameBorderThickness = 37
@@ -98,6 +99,20 @@ func SetDwmCornerPreferenceValue(hWnd windows.HWND, preference int32) bool {
 
 func GetDwmCornerPreference(hWnd windows.HWND) (int32, bool) {
 	return getDwmInt32(hWnd, dwmwaWindowCornerPreference)
+}
+
+func GetDwmExtendedFrameBounds(hWnd windows.HWND, rect *Rect) bool {
+	if err := dwmGetWindowAttribute.Find(); err != nil {
+		return false
+	}
+	hresult, _, _ := syscall.SyscallN(
+		dwmGetWindowAttribute.Addr(),
+		uintptr(hWnd),
+		dwmwaExtendedFrameBounds,
+		uintptr(unsafe.Pointer(rect)),
+		unsafe.Sizeof(*rect),
+	)
+	return int32(hresult) >= 0
 }
 
 func getDwmInt32(hWnd windows.HWND, attribute uintptr) (int32, bool) {
