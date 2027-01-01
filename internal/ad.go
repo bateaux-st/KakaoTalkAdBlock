@@ -13,11 +13,24 @@ const (
 	MainViewPadding     = 31
 )
 
+// sizeMatches skips redundant SetWindowPos calls, which would also re-raise the view in z-order.
+func sizeMatches(handle windows.HWND, width, height int32) bool {
+	var cur winapi.Rect
+	if !winapi.GetWindowRect(handle, &cur) {
+		return false
+	}
+	return cur.Right-cur.Left == width && cur.Bottom-cur.Top == height
+}
+
 func HideLockScreenAdArea(windowText string, rect *winapi.Rect, handle windows.HWND) {
 	if strings.HasPrefix(windowText, "LockModeView") {
 		width := rect.Right - rect.Left - LayoutShadowPadding
 		height := rect.Bottom - rect.Top
-		resizeView(handle, width, height)
+		if sizeMatches(handle, width, height) {
+			return
+		}
+		winapi.UpdateWindow(handle)
+		winapi.SetWindowPos(handle, 0, 0, 0, width, height, winapi.SwpNomove|winapi.SwpNozorder)
 	}
 }
 
@@ -28,16 +41,11 @@ func HideMainViewAdArea(windowText string, rect *winapi.Rect, handle windows.HWN
 		if height < 1 {
 			return
 		}
-		resizeView(handle, width, height)
+		if sizeMatches(handle, width, height) {
+			return
+		}
+		winapi.UpdateWindow(handle)
+		Mark("first_hide_mainview")
+		winapi.SetWindowPos(handle, 0, 0, 0, width, height, winapi.SwpNomove|winapi.SwpNozorder)
 	}
-}
-
-func resizeView(handle windows.HWND, width, height int32) {
-	current := new(winapi.Rect)
-	// Resizing raises a WinEvent, which would trigger another pass.
-	if winapi.GetWindowRect(handle, current) && current.Right-current.Left == width && current.Bottom-current.Top == height {
-		return
-	}
-	winapi.UpdateWindow(handle)
-	winapi.SetWindowPos(handle, 0, 0, 0, width, height, winapi.SwpNomove)
 }

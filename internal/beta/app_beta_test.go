@@ -117,8 +117,13 @@ func TestRemoveAdsWindowLayouts(t *testing.T) {
 			if test.blocked {
 				var bounds winapi.Rect
 				_, _, _ = windows.NewLazySystemDLL("gdi32.dll").NewProc("GetRgnBox").Call(region, uintptr(unsafe.Pointer(&bounds)))
-				if regionType == 0 || bounds.Bottom < 495 || bounds.Bottom > 496 {
-					t.Errorf("region type=%d bounds=%+v, want bottom between 495 and 496", regionType, bounds)
+				dpi := winapi.GetDpiForWindow(main)
+				if dpi == 0 {
+					dpi = 96
+				}
+				wantBottom := int32(500) - scaleDpiValue(clipExtraPadding, referenceDPI, dpi)
+				if regionType == 0 || bounds.Bottom < wantBottom-1 || bounds.Bottom > wantBottom {
+					t.Errorf("region type=%d bounds=%+v, want bottom between %d and %d", regionType, bounds, wantBottom-1, wantBottom)
 				}
 			} else if regionType != 0 {
 				t.Errorf("non-ad window region changed: type=%d", regionType)

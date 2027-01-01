@@ -8,16 +8,26 @@ import (
 	"kakaotalkadblock/internal/win"
 	"kakaotalkadblock/winres"
 	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/energye/systray"
-
-	_ "kakaotalkadblock/winres"
+	"golang.org/x/sys/windows"
 )
 
 const VERSION = "2.2.8"
 
+var singleInstanceMutex windows.Handle
+
 func main() {
+	internal.Mark("main")
+	if !acquireSingleInstance() {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var runMu sync.Mutex
+	var runDone <-chan struct{}
 	destroy := func() {
 		cancel()
 		systray.Quit()
@@ -26,21 +36,29 @@ func main() {
 		menu.ShowMenu()
 	})
 	systray.Run(func() {
+		internal.Mark("onReady")
 		systray.SetIcon(winres.IconData)
 		systray.SetTooltip("KakaoTalkAdBlock")
 		systray.AddMenuItem(VERSION, VERSION).Disable()
 		checkRelease := systray.AddMenuItem("", "Check latest releases")
 		checkRelease.Click(func() {
 			exec.Command(
-				"rundll32",
+				filepath.Join(internal.SystemDir(), "rundll32.exe"),
 				"url.dll,FileProtocolHandler",
-				"https://github.com/blurfx/KakaoTalkAdBlock/releases",
+				"https://github.com/darknisfire/KakaoTalkAdBlock/releases",
 			).Start()
 		})
 		checkRelease.Hide()
 		systray.AddSeparator()
 		go func() {
-			tagName, hasNewRelease := internal.CheckLatestVersion(VERSION)
+			time.Sleep(15 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			tagName, hasNewRelease := internal.CheckLatestVersion(ctx, VERSION)
+			internal.Mark("version_check_done")
 			if hasNewRelease {
 				checkRelease.SetTitle("New version available: " + tagName)
 				checkRelease.Show()
@@ -62,8 +80,37 @@ func main() {
 		})
 		systray.AddMenuItem("E&xit", "Exit").Click(destroy)
 
-		internal.Run(ctx)
+		d := internal.Run(ctx)
+		runMu.Lock()
+		runDone = d
+		runMu.Unlock()
 	}, func() {
 		cancel()
+		runMu.Lock()
+		d := runDone
+		runMu.Unlock()
+		if d != nil {
+			select {
+			case <-d:
+			case <-time.After(3 * time.Second):
+			}
+		}
 	})
+}
+
+// Local\ scopes the mutex to the current session, so one instance per logged-in user.
+func acquireSingleInstance() bool {
+	name, _ := windows.UTF16PtrFromString(`Local\KakaoTalkAdBlock`)
+	h, err := windows.CreateMutex(nil, false, name)
+	if err == windows.ERROR_ALREADY_EXISTS {
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		return false
+	}
+	if err != nil {
+		return true // mutex creation itself failed: proceed unguarded
+	}
+	singleInstanceMutex = h
+	return true
 }
