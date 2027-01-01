@@ -3,6 +3,7 @@ package internal
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -21,10 +22,14 @@ var hookedEventRanges = [][2]uint32{
 }
 
 var winEvents = make(chan struct{}, 1)
+var discoveryDirty atomic.Bool
 
-var winEventCallback = syscall.NewCallback(func(_, _, hwnd, idObject, _, _, _ uintptr) uintptr {
+var winEventCallback = syscall.NewCallback(func(_, event, hwnd, idObject, _, _, _ uintptr) uintptr {
 	if hwnd == 0 || int32(idObject) != winapi.ObjidWindow {
 		return 0
+	}
+	if uint32(event) != winapi.EventObjectLocationchange {
+		discoveryDirty.Store(true)
 	}
 	select {
 	case winEvents <- struct{}{}:
@@ -65,6 +70,8 @@ func (h *winEventHooks) stop() {
 func (h *winEventHooks) run(ready chan<- struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	previousDpiContext := winapi.EnableThreadPerMonitorV2DpiAwareness()
+	defer winapi.RestoreThreadDpiAwareness(previousDpiContext)
 	defer close(h.done)
 
 	var msg winapi.Msg

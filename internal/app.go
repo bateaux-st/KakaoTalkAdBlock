@@ -4,9 +4,9 @@ import (
 	"context"
 	"kakaotalkadblock/internal/beta"
 	"kakaotalkadblock/internal/win/winapi"
-	"maps"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,24 +26,45 @@ type processInfo struct {
 	kakao  bool
 }
 
+// mutex guards the maps below so the optional -tags timing reporter can read
+// their sizes concurrently with the single run goroutine.
+var mutex = &sync.Mutex{}
 var processCache = make(map[uint32]processInfo)
-var imagePath = make([]uint16, windows.MAX_LONG_PATH)
 var mainWindowHandleMap = make(map[windows.HWND]struct{})
 var adSubwindowCandidateMap = make(map[windows.HWND]struct{})
-var windowTextMap = make(map[windows.HWND]string)
 var windowClassMap = make(map[windows.HWND]string)
 var customScrollHandleMap = make(map[windows.HWND]bool)
 
-var childWindowCollector []windows.HWND
-var childWindowCollectorCallback = syscall.NewCallback(func(handle windows.HWND, _ uintptr) uintptr {
-	childWindowCollector = append(childWindowCollector, handle)
+var childCollector []windows.HWND
+var childCollectorCallback = syscall.NewCallback(func(handle windows.HWND, _ uintptr) uintptr {
+	childCollector = append(childCollector, handle)
 	return 1
 })
 
-func getChildWindows(parent windows.HWND) []windows.HWND {
-	childWindowCollector = childWindowCollector[:0]
-	winapi.EnumChildWindows(parent, childWindowCollectorCallback, 0)
-	return append([]windows.HWND(nil), childWindowCollector...)
+// collectChildren returns every descendant of parent. The slice is backed by
+// childCollector, so the next call overwrites it.
+func collectChildren(parent windows.HWND) []windows.HWND {
+	childCollector = childCollector[:0]
+	winapi.EnumChildWindows(parent, childCollectorCallback, 0)
+	return childCollector
+}
+
+func queryProcessImageName(handle windows.Handle) (string, error) {
+	var stackBuf [512]uint16
+	size := uint32(len(stackBuf))
+	err := windows.QueryFullProcessImageName(handle, 0, &stackBuf[0], &size)
+	if err == nil {
+		return windows.UTF16ToString(stackBuf[:size]), nil
+	}
+	if err != windows.ERROR_INSUFFICIENT_BUFFER {
+		return "", err
+	}
+	longBuf := make([]uint16, windows.MAX_LONG_PATH)
+	size = uint32(len(longBuf))
+	if err := windows.QueryFullProcessImageName(handle, 0, &longBuf[0], &size); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(longBuf[:size]), nil
 }
 
 func isKakaoProcess(processId uint32) bool {
@@ -55,14 +76,14 @@ func isKakaoProcess(processId uint32) bool {
 		processCache[processId] = processInfo{}
 		return false
 	}
-	size := uint32(len(imagePath))
-	if err := windows.QueryFullProcessImageName(handle, 0, &imagePath[0], &size); err != nil {
+	fullPath, err := queryProcessImageName(handle)
+	if err != nil {
 		windows.CloseHandle(handle)
 		processCache[processId] = processInfo{}
 		return false
 	}
-	name := filepath.Base(windows.UTF16ToString(imagePath[:size]))
-	kakao := strings.ToLower(name) == executable || beta.IsExecutable(name)
+	name := filepath.Base(fullPath)
+	kakao := strings.EqualFold(name, executable) || beta.IsExecutable(name)
 	processCache[processId] = processInfo{handle: handle, kakao: kakao}
 	return kakao
 }
@@ -80,6 +101,20 @@ func forgetExitedProcesses() {
 	}
 }
 
+func sameKakaoProcesses(watched map[uint32]struct{}) bool {
+	count := 0
+	for processId, info := range processCache {
+		if !info.kakao {
+			continue
+		}
+		if _, ok := watched[processId]; !ok {
+			return false
+		}
+		count++
+	}
+	return count == len(watched)
+}
+
 func kakaoProcesses() map[uint32]struct{} {
 	processIds := make(map[uint32]struct{})
 	for processId, info := range processCache {
@@ -90,29 +125,35 @@ func kakaoProcesses() map[uint32]struct{} {
 	return processIds
 }
 
+// Declared outside the callback so &trackWindowPid is not heap-allocated per window.
+var trackWindowPid uint32
+
 var trackWindowCallback = syscall.NewCallback(func(handle windows.HWND, _ uintptr) uintptr {
-	var processId uint32
-	winapi.GetWindowThreadProcessId(handle, &processId)
-	if !isKakaoProcess(processId) {
+	if winapi.GetWindowThreadProcessId(handle, &trackWindowPid) == 0 {
 		return 1
 	}
-	className := winapi.GetClassName(handle)
-	parentHandle := winapi.GetParent(handle)
-	beta.TrackWindow(handle, className, parentHandle)
+	if !isKakaoProcess(trackWindowPid) {
+		return 1
+	}
+	className := getWindowClass(handle)
+	if beta.IsQt6WindowClass(className) {
+		beta.TrackWindow(handle, className, winapi.GetParent(handle))
+		return 1
+	}
 	if className == "EVA_Window_Dblclk" || className == "EVA_Window" {
-		windowText := winapi.GetWindowText(handle)
-
+		parentHandle := winapi.GetParent(handle)
+		hasTitle := winapi.GetWindowTextLength(handle) > 0
 		switch className {
 		case "EVA_Window_Dblclk":
-			if windowText != "" && parentHandle == 0 {
+			if hasTitle && parentHandle == 0 {
 				mainWindowHandleMap[handle] = struct{}{}
-			} else if windowText == "" && parentHandle != 0 {
+			} else if !hasTitle && parentHandle != 0 {
 				if _, ok := mainWindowHandleMap[parentHandle]; ok {
 					adSubwindowCandidateMap[handle] = struct{}{}
 				}
 			}
 		case "EVA_Window":
-			if windowText == "" && parentHandle == 0 {
+			if !hasTitle && parentHandle == 0 {
 				adSubwindowCandidateMap[handle] = struct{}{}
 			}
 		}
@@ -120,55 +161,98 @@ var trackWindowCallback = syscall.NewCallback(func(handle windows.HWND, _ uintpt
 	return 1
 })
 
-func processWindows() bool {
-	winapi.EnumWindows(trackWindowCallback, 0)
+// windowLiveness is reused by every evictDeadWindows pass so the pass does not allocate.
+var windowLiveness = make(map[windows.HWND]bool)
+
+// evictDeadWindows drops handles of destroyed windows from the per-window
+// caches. The caller must hold mutex.
+func evictDeadWindows() {
+	clear(windowLiveness)
+	for h := range mainWindowHandleMap {
+		evictIfDead(h)
+	}
+	for h := range adSubwindowCandidateMap {
+		evictIfDead(h)
+	}
+	for h := range windowClassMap {
+		evictIfDead(h)
+	}
+	for h := range customScrollHandleMap {
+		evictIfDead(h)
+	}
+}
+
+func evictIfDead(h windows.HWND) {
+	alive, checked := windowLiveness[h]
+	if !checked {
+		alive = winapi.IsWindow(h)
+		windowLiveness[h] = alive
+	}
+	if alive {
+		return
+	}
+	delete(mainWindowHandleMap, h)
+	delete(adSubwindowCandidateMap, h)
+	delete(windowClassMap, h)
+	delete(customScrollHandleMap, h)
+}
+
+var passChildHandles []windows.HWND
+
+func processWindows(discover bool) bool {
+	if discover {
+		winapi.EnumWindows(trackWindowCallback, 0)
+	}
 	return removeAds()
 }
 
 func removeAds() bool {
+	var rect winapi.Rect
 	for wnd := range mainWindowHandleMap {
 		if wnd == 0 {
 			continue
 		}
-		childHandles := getChildWindows(wnd)
-		if !isMainWindow(childHandles) {
+		// Copy: classNameStartsWith below reuses the collector.
+		passChildHandles = append(passChildHandles[:0], collectChildren(wnd)...)
+		if !isMainWindow(passChildHandles) || len(passChildHandles) == 0 {
 			continue
 		}
 
-		rect := new(winapi.Rect)
-		winapi.GetWindowRect(wnd, rect)
-		for _, childHandle := range childHandles[1:] {
-			className := getWindowClass(childHandle)
-			windowText := getWindowText(childHandle)
-			parentHandle := winapi.GetParent(childHandle)
-			if parentHandle != wnd {
+		rect = winapi.Rect{}
+		winapi.GetWindowRect(wnd, &rect)
+		for i, childHandle := range passChildHandles {
+			if winapi.GetParent(childHandle) != wnd {
 				continue
 			}
-			parentText := getWindowText(parentHandle)
-
-			if className == "EVA_ChildWindow" && windowText == "" && parentText != "" {
-				hasCustomScroll, ok := customScrollHandleMap[wnd]
-				if !ok {
-					hasCustomScroll = classNameStartsWith(childHandle, "_EVA_")
-					customScrollHandleMap[wnd] = hasCustomScroll
-				}
-				if !hasCustomScroll {
-					winapi.SendMessage(childHandle, winapi.WmClose, 0, 0)
+			className := getWindowClass(childHandle)
+			// Read fresh text so late-titled OnlineMainView/LockModeView children are never missed.
+			windowText := winapi.GetWindowText(childHandle)
+			// The top-most child is never sent WM_CLOSE (video playback window).
+			if i > 0 {
+				if className == "EVA_ChildWindow" && windowText == "" && winapi.GetWindowTextLength(wnd) > 0 {
+					hasCustomScroll, ok := customScrollHandleMap[wnd]
+					if !ok {
+						hasCustomScroll = classNameStartsWith(childHandle, "_EVA_")
+						customScrollHandleMap[wnd] = hasCustomScroll
+					}
+					if !hasCustomScroll {
+						winapi.SendMessage(childHandle, winapi.WmClose, 0, 0)
+					}
 				}
 			}
-			HideMainViewAdArea(windowText, rect, childHandle)
-			HideLockScreenAdArea(windowText, rect, childHandle)
+			HideMainViewAdArea(windowText, &rect, childHandle)
+			HideLockScreenAdArea(windowText, &rect, childHandle)
 		}
 	}
 	for wnd := range adSubwindowCandidateMap {
 		if !winapi.IsWindow(wnd) {
 			delete(adSubwindowCandidateMap, wnd)
-			delete(windowTextMap, wnd)
 			delete(windowClassMap, wnd)
 			continue
 		}
 		if winapi.IsWindowVisible(wnd) && hasChromeLegacyWindow(wnd) {
-			winapi.ShowWindow(wnd, 0)
+			markPopupHide(wnd)
+			winapi.ShowWindow(wnd, winapi.SwHide)
 		}
 	}
 	return beta.RemoveAds()
@@ -178,7 +262,7 @@ func classNameStartsWith(handle windows.HWND, className string) bool {
 	if strings.HasPrefix(getWindowClass(handle), className) {
 		return true
 	}
-	for _, wnd := range getChildWindows(handle) {
+	for _, wnd := range collectChildren(handle) {
 		if strings.HasPrefix(getWindowClass(wnd), className) {
 			return true
 		}
@@ -187,11 +271,11 @@ func classNameStartsWith(handle windows.HWND, className string) bool {
 }
 
 func hasChromeLegacyWindow(handle windows.HWND) bool {
-	if getWindowText(handle) == "Chrome Legacy Window" {
+	if winapi.GetWindowText(handle) == "Chrome Legacy Window" {
 		return true
 	}
-	for _, wnd := range getChildWindows(handle) {
-		if getWindowText(wnd) == "Chrome Legacy Window" {
+	for _, wnd := range collectChildren(handle) {
+		if winapi.GetWindowText(wnd) == "Chrome Legacy Window" {
 			return true
 		}
 	}
@@ -213,15 +297,6 @@ func isMainWindow(handles []windows.HWND) bool {
 	return false
 }
 
-func getWindowText(handle windows.HWND) string {
-	text, ok := windowTextMap[handle]
-	if !ok {
-		text = winapi.GetWindowText(handle)
-		windowTextMap[handle] = text
-	}
-	return text
-}
-
 func getWindowClass(handle windows.HWND) string {
 	class, ok := windowClassMap[handle]
 	if !ok {
@@ -231,8 +306,16 @@ func getWindowClass(handle windows.HWND) string {
 	return class
 }
 
-func Run(ctx context.Context) {
-	go run(ctx, startWinEventHooks())
+// Run starts the ad-block loop and returns a channel that closes after WinEvent
+// hooks are removed and clipped windows are restored.
+func Run(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	hooks := startWinEventHooks()
+	go func() {
+		defer close(done)
+		run(ctx, hooks)
+	}()
+	return done
 }
 
 func run(ctx context.Context, hooks *winEventHooks) {
@@ -244,6 +327,7 @@ func run(ctx context.Context, hooks *winEventHooks) {
 	pass := time.NewTimer(0)
 	defer pass.Stop()
 	passPending := true
+	discoveryDirty.Store(true)
 	var lastPass time.Time
 
 	schedule := func(delay time.Duration) {
@@ -263,17 +347,39 @@ func run(ctx context.Context, hooks *winEventHooks) {
 		case <-ctx.Done():
 			return
 		case <-poll.C:
+			if ctx.Err() != nil {
+				return
+			}
+			Mark("poll_tick")
+			mutex.Lock()
 			forgetExitedProcesses()
+			evictDeadWindows()
+			mutex.Unlock()
+			discoveryDirty.Store(true)
 			schedule(0)
 		case <-winEvents:
+			if ctx.Err() != nil {
+				return
+			}
 			schedule(eventSettleDelay)
 		case <-pass.C:
+			if ctx.Err() != nil {
+				return
+			}
+			Mark("pass_tick")
 			passPending = false
 			lastPass = time.Now()
-			refreshPending := processWindows()
-			if processIds := kakaoProcesses(); !maps.Equal(processIds, watched) {
-				watched = processIds
-				hooks.watch(processIds)
+			discover := discoveryDirty.Swap(false)
+			mutex.Lock()
+			refreshPending := processWindows(discover)
+			var updatedWatched map[uint32]struct{}
+			if discover && !sameKakaoProcesses(watched) {
+				updatedWatched = kakaoProcesses()
+			}
+			mutex.Unlock()
+			if updatedWatched != nil {
+				watched = updatedWatched
+				hooks.watch(watched)
 			}
 			if refreshPending {
 				schedule(minPassInterval)

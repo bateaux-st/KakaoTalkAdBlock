@@ -9,6 +9,8 @@ const (
 	SwpNoactivate   = 0x0010
 	SwpFramechanged = 0x0020
 
+	SwHide = 0
+
 	DwmFrameWindowStyles = 0x00C40000
 	WindowStateStyles    = 0x21000000
 

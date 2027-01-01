@@ -55,7 +55,7 @@ func IsExecutable(name string) bool {
 }
 
 func TrackWindow(handle windows.HWND, className string, parentHandle windows.HWND) {
-	if !isQt6WindowClass(className) {
+	if !IsQt6WindowClass(className) {
 		return
 	}
 	mutex.Lock()
@@ -70,13 +70,16 @@ func TrackWindow(handle windows.HWND, className string, parentHandle windows.HWN
 }
 
 func RemoveAds() (refreshPending bool) {
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(mainWindowHandleMap) == 0 {
+		return false
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	previousDpiContext := winapi.EnableThreadPerMonitorV2DpiAwareness()
 	defer winapi.RestoreThreadDpiAwareness(previousDpiContext)
 
-	mutex.Lock()
-	defer mutex.Unlock()
 	for mainWindow := range mainWindowHandleMap {
 		if !winapi.IsWindow(mainWindow) {
 			delete(mainWindowHandleMap, mainWindow)
@@ -107,7 +110,7 @@ func Restore() {
 	}
 }
 
-func isQt6WindowClass(className string) bool {
+func IsQt6WindowClass(className string) bool {
 	return strings.HasPrefix(className, qt6WindowClassPrefix) && strings.HasSuffix(className, qtWindowClassSuffix)
 }
 
@@ -132,12 +135,12 @@ func hideAds(mainWindow windows.HWND) {
 			continue
 		}
 		adWindow := winapi.GetParent(chromeHost)
-		if !isQt6WindowClass(winapi.GetClassName(adWindow)) || winapi.GetWindowText(adWindow) != qt6AdContainerTitle {
+		if !IsQt6WindowClass(winapi.GetClassName(adWindow)) || winapi.GetWindowText(adWindow) != qt6AdContainerTitle {
 			continue
 		}
 		// An owned popup can wrap the Qt child that hosts the WebView.
 		for parent := winapi.GetParent(adWindow); parent != 0 && parent != mainWindow; parent = winapi.GetParent(adWindow) {
-			if !isQt6WindowClass(winapi.GetClassName(parent)) || winapi.GetWindowText(parent) != qt6AdContainerTitle {
+			if !IsQt6WindowClass(winapi.GetClassName(parent)) || winapi.GetWindowText(parent) != qt6AdContainerTitle {
 				break
 			}
 			adWindow = parent
