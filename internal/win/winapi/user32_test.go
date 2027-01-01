@@ -33,6 +33,8 @@ func TestAllocs(t *testing.T) {
 		{"GetParent", 0, func() { GetParent(desktop) }},
 		{"IsWindow", 0, func() { IsWindow(desktop) }},
 		{"GetWindowRect", 0, func() { GetWindowRect(desktop, &r) }},
+		{"GetMonitorWorkArea", 0, func() { GetMonitorWorkArea(desktop) }},
+		{"IsPrimaryMouseButtonDown", 0, func() { IsPrimaryMouseButtonDown() }},
 	}
 	for _, c := range cases {
 		got := testing.AllocsPerRun(1000, c.fn)
