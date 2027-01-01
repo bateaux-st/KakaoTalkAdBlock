@@ -18,22 +18,46 @@ const (
 )
 
 var hookedEventRanges = [][2]uint32{
+	{winapi.EventSystemMovesizestart, winapi.EventSystemMovesizeend},
 	{winapi.EventObjectCreate, winapi.EventObjectHide},
 	{winapi.EventObjectLocationchange, winapi.EventObjectNamechange},
 }
 
 var winEvents = make(chan struct{}, 1)
+var moveSizeEnded = make(chan struct{}, 1)
 var discoveryDirty atomic.Bool
 
 var winEventCallback = syscall.NewCallback(func(_, event, hwnd, idObject, _, _, _ uintptr) uintptr {
 	if hwnd == 0 || int32(idObject) != winapi.ObjidWindow {
 		return 0
 	}
-	if uint32(event) == winapi.EventObjectLocationchange {
-		beta.HandleLiveLocationChange(windows.HWND(hwnd))
-	} else {
-		if uint32(event) == winapi.EventObjectShow {
-			beta.HandleLiveAdShow(windows.HWND(hwnd))
+	handleWinEvent(uint32(event), windows.HWND(hwnd))
+	return 0
+})
+
+func handleWinEvent(event uint32, hwnd windows.HWND) {
+	switch event {
+	case winapi.EventSystemMovesizestart:
+		beta.SetMoveSize(hwnd, true)
+		return
+	case winapi.EventSystemMovesizeend:
+		if beta.SetMoveSize(hwnd, false) {
+			select {
+			case moveSizeEnded <- struct{}{}:
+			default:
+			}
+		}
+		return
+	case winapi.EventObjectLocationchange:
+		beta.HandleLiveLocationChange(hwnd)
+		if beta.InMoveSize(hwnd) {
+			return
+		}
+	default:
+		if event == winapi.EventObjectShow {
+			beta.HandleLiveAdShow(hwnd)
+		} else if event == winapi.EventObjectDestroy {
+			beta.SetMoveSize(hwnd, false)
 		}
 		discoveryDirty.Store(true)
 	}
@@ -41,8 +65,7 @@ var winEventCallback = syscall.NewCallback(func(_, event, hwnd, idObject, _, _, 
 	case winEvents <- struct{}{}:
 	default:
 	}
-	return 0
-})
+}
 
 // WinEvent hooks must be serviced and removed on the thread that installed them.
 type winEventHooks struct {

@@ -34,6 +34,7 @@ func resetBetaState() {
 	snapMu.Lock()
 	snapTargetMap = make(map[windows.HWND]snapTarget)
 	liveAdOwners = make(map[windows.HWND]windows.HWND)
+	clear(moveSizeWindows)
 	snapMu.Unlock()
 }
 
@@ -443,6 +444,9 @@ func TestLiveResize(t *testing.T) {
 			t.Fatalf("%dx%d: stale live target %+v", width, height, target)
 		}
 	}
+	if !SetMoveSize(main, true) {
+		t.Fatal("did not track the start of a live resize")
+	}
 	for _, size := range [][2]int32{{518, 1120}, {518, 540}, {720, 540}, {360, 540}} {
 		w, h := size[0], size[1]
 		if !winapi.SetWindowPos(main, 0, 0, 0, w, h, flags) {
@@ -450,6 +454,21 @@ func TestLiveResize(t *testing.T) {
 		}
 		HandleLiveLocationChange(main)
 		check(w, h)
+	}
+	// A pending pass for another window must not touch this window mid-drag.
+	RemoveAds()
+	if clip := windowClipMap[main]; clip.appliedWidth != 518 || clip.appliedHeight != 810 {
+		t.Fatalf("full pass ran during resize: %+v", clip)
+	}
+	oldButton := isPrimaryMouseButtonDown
+	defer func() { isPrimaryMouseButtonDown = oldButton }()
+	isPrimaryMouseButtonDown = func() bool { return true }
+	if RecoverMoveSize() || !InMoveSize(main) {
+		t.Fatal("poll ended an active drag")
+	}
+	isPrimaryMouseButtonDown = func() bool { return false }
+	if !RecoverMoveSize() || InMoveSize(main) || RecoverMoveSize() {
+		t.Fatal("missed MOVESIZEEND was not recovered exactly once")
 	}
 	if RemoveAds() {
 		t.Error("live resize caused another refresh")
@@ -469,6 +488,30 @@ func TestLiveResize(t *testing.T) {
 		t.Errorf("live resize allocated %v times/op, want 0", allocs)
 	}
 	check(width, 540)
+	// Use a native child here as well, so a Go test window procedure cannot
+	// introduce allocations into the synchronous show/hide sequence.
+	child, _, err := user32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(class)), 0,
+		0x50000000, 0, 440, uintptr(width), 100, h, 0, 0, 0)
+	if child == 0 {
+		t.Fatalf("CreateWindowExW ad: %v", err)
+	}
+	ad := windows.HWND(child)
+	clipWindowForAd(main, ad)
+	SetMoveSize(main, true)
+	const swpShowWindow = 0x0040
+	if allocs := testing.AllocsPerRun(100, func() {
+		winapi.SetWindowPos(ad, 0, 0, 0, width, 100, flags|swpShowWindow)
+		HandleLiveAdShow(ad)
+	}); allocs != 0 {
+		t.Errorf("live ad hide allocated %v times/op, want 0", allocs)
+	}
+	if winapi.IsWindowVisible(ad) {
+		t.Fatal("ad remained visible during live resize")
+	}
+	Restore()
+	if InMoveSize(main) {
+		t.Fatal("Restore left an active move/size state")
+	}
 }
 
 func TestRetainedClipResize(t *testing.T) {

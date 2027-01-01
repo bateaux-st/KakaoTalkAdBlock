@@ -356,7 +356,18 @@ func run(ctx context.Context, hooks *winEventHooks) {
 			evictDeadWindows()
 			mutex.Unlock()
 			discoveryDirty.Store(true)
-			schedule(0)
+			if beta.RecoverMoveSize() {
+				expeditePass(pass, passPending)
+				passPending = true
+			} else {
+				schedule(0)
+			}
+		case <-moveSizeEnded:
+			if ctx.Err() != nil {
+				return
+			}
+			expeditePass(pass, passPending)
+			passPending = true
 		case <-winEvents:
 			if ctx.Err() != nil {
 				return
@@ -386,4 +397,17 @@ func run(ctx context.Context, hooks *winEventHooks) {
 			}
 		}
 	}
+}
+
+// A release supersedes both the settle delay and the minimum pass interval,
+// even when an unrelated event has already armed the timer. The run loop is
+// the sole receiver, so an expired pending tick can be drained here.
+func expeditePass(pass *time.Timer, pending bool) {
+	if pending && !pass.Stop() {
+		select {
+		case <-pass.C:
+		default:
+		}
+	}
+	pass.Reset(0)
 }

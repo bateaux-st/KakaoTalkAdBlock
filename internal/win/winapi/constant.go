@@ -22,7 +22,10 @@ const (
 	PmNoremove = 0x0000
 
 	WineventOutofcontext      = 0x0000
+	EventSystemMovesizestart  = 0x000A
+	EventSystemMovesizeend    = 0x000B
 	EventObjectCreate         = 0x8000
+	EventObjectDestroy        = 0x8001
 	EventObjectShow           = 0x8002
 	EventObjectHide           = 0x8003
 	EventObjectLocationchange = 0x800B
