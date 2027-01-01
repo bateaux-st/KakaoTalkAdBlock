@@ -23,6 +23,7 @@ const (
 	clipExtraPadding      = 6
 	cornerDiameter        = 16
 	referenceDPI          = 144
+	maxAdoptedCropDIP     = 200 // Allow twice the typical 100-DIP banner on recovery.
 )
 
 const (
@@ -33,37 +34,59 @@ const (
 	snapReferenceDPI        = 96
 )
 
-type snapTarget struct {
+// The same geometry describes both the applied region and the snap target.
+// The crop in physical pixels is windowHeight - visibleHeight.
+type clipGeometry struct {
 	visibleHeight int32
 	windowWidth   int32
 	windowHeight  int32
 	dpi           uint32
+	zoomed        bool
+}
+
+type cropSource struct {
+	adHeight    int32
+	bottomInset int32
+	dpi         uint32
+	adWindow    windows.HWND
+}
+
+type snapTarget struct {
+	clipGeometry
+	source                cropSource
+	dwmMarginsUnavailable bool
+	regionDirty           bool // overlapping writes with different dimensions
 }
 
 type windowClip struct {
-	adHeight            int32
-	bottomInset         int32
-	dpi                 uint32
-	adWindow            windows.HWND
-	originalStyle       uintptr
-	styleChanged        bool
-	dwmMarginsSupported int8
-	appliedWidth        int32
-	appliedHeight       int32
-	appliedCropHeight   int32
-	appliedDpi          uint32
-	refreshTicks        uint8
-	lastLeft            int32
-	lastTop             int32
-	hasPosition         bool
-	movePending         bool
+	cropSource
+	originalFrameStyle    uintptr
+	originalCorner        int32
+	fallbackActive        bool
+	dwmMarginsUnavailable bool
+	appliedWidth          int32
+	appliedHeight         int32
+	appliedCropHeight     int32
+	appliedDpi            uint32
+	appliedZoomed         bool
+	refreshTicks          uint8
+	lastLeft              int32
+	lastTop               int32
+	hasPosition           bool
+	movePending           bool
 }
 
 var isPrimaryMouseButtonDown = winapi.IsPrimaryMouseButtonDown
+var setDwmBorderMargins = winapi.SetDwmBorderMargins
+var setDwmBorderColorNone = winapi.SetDwmBorderColorNone
 
 var mutex = &sync.Mutex{}
+
+// The hook only takes snapMu. Never call Win32 with snapMu held, or take
+// mutex from the hook: a cross-process call can dispatch another WinEvent.
 var snapMu = &sync.RWMutex{}
 var snapTargetMap = make(map[windows.HWND]snapTarget)
+var liveAdOwners = make(map[windows.HWND]windows.HWND)
 var mainWindowHandleMap = make(map[windows.HWND]struct{})
 var ownedWindowHandleMap = make(map[windows.HWND]windows.HWND)
 var windowClipMap = make(map[windows.HWND]windowClip)
@@ -153,6 +176,7 @@ func Restore() {
 	defer mutex.Unlock()
 	for mainWindow := range windowClipMap {
 		clearWindowClip(mainWindow)
+		delete(windowClipMap, mainWindow)
 	}
 }
 
@@ -194,7 +218,7 @@ func hideAds(mainWindow windows.HWND) {
 	}
 
 	if !foundAd {
-		snapExistingClippedWindow(mainWindow)
+		clipWindowForAd(mainWindow, 0)
 	}
 }
 
@@ -216,8 +240,8 @@ func belongsToMainWindow(mainWindow, handle windows.HWND) bool {
 // The returned slice is backed by adCandidateScratch (mutex held).
 func getAdCandidateWindows(mainWindow windows.HWND) []windows.HWND {
 	var mainRect winapi.Rect
-	includeHidden := false
-	if winapi.GetWindowRect(mainWindow, &mainRect) {
+	_, includeHidden := windowClipMap[mainWindow]
+	if !includeHidden && winapi.GetWindowRect(mainWindow, &mainRect) {
 		_, includeHidden = plausibleExistingClip(mainWindow, mainRect.Right-mainRect.Left, mainRect.Bottom-mainRect.Top)
 	}
 	adCandidateScratch = append(adCandidateScratch[:0], collectChildWindows(mainWindow)...)
@@ -231,10 +255,12 @@ func getAdCandidateWindows(mainWindow windows.HWND) []windows.HWND {
 	return adCandidateScratch
 }
 
+// adWindow may be zero while the WebView is missing. A retained clip still
+// needs the same region, frame and snap updates as a freshly measured one.
 func clipWindowForAd(mainWindow, adWindow windows.HWND) {
-	if !winapi.IsWindow(adWindow) {
-		return
-	}
+	snapMu.RLock()
+	previous := snapTargetMap[mainWindow]
+	snapMu.RUnlock()
 	var mainRect winapi.Rect
 	if !winapi.GetWindowRect(mainWindow, &mainRect) {
 		return
@@ -245,130 +271,86 @@ func clipWindowForAd(mainWindow, adWindow windows.HWND) {
 		return
 	}
 
-	currentDpi := winapi.GetDpiForWindow(mainWindow)
-	if currentDpi == 0 {
-		currentDpi = snapReferenceDPI
-	}
+	currentDpi := windowDPI(mainWindow)
 
 	clip, known := windowClipMap[mainWindow]
-	clip.adWindow = adWindow
-
+	adVisible := adWindow != 0 && winapi.IsWindowVisible(adWindow)
 	var adRect winapi.Rect
-	measured := false
-	if winapi.GetWindowRect(adWindow, &adRect) {
+	if adVisible && winapi.GetWindowRect(adWindow, &adRect) {
 		if adHeight, bottomInset, ok := measureAd(&mainRect, &adRect); ok {
 			clip.adHeight = adHeight
 			clip.bottomInset = bottomInset
 			clip.dpi = currentDpi
-			measured = true
 		}
 	}
 
-	extraPadding := scaleDpiValue(clipExtraPadding, referenceDPI, currentDpi)
-	if !measured {
-		if !known || clip.adHeight < 1 || clip.dpi == 0 {
-			// Recover after an abrupt exit where adWindow was already collapsed to 0x0
-			// while mainWindow still carries our clip region.
-			if visHeight, ok := plausibleExistingClip(mainWindow, mainWidth, mainHeight); ok {
-				seededAdHeight := (mainHeight - visHeight) - extraPadding
-				if seededAdHeight < 1 {
-					return
-				}
-				clip.adHeight = seededAdHeight
-				clip.bottomInset = 0
-				clip.dpi = currentDpi
-				known = true
-			} else {
-				return
-			}
-		} else if clip.dpi != currentDpi {
-			clip.adHeight = scaleDpiValue(clip.adHeight, clip.dpi, currentDpi)
-			clip.bottomInset = scaleDpiValue(clip.bottomInset, clip.dpi, currentDpi)
-			clip.dpi = currentDpi
+	if clip.adHeight == 0 {
+		// Only read the region on adoption. After a resize its bottom still
+		// describes the old window and cannot be used to measure the crop.
+		visibleHeight, ok := plausibleExistingClip(mainWindow, mainWidth, mainHeight)
+		if !ok {
+			clearSnapTarget(mainWindow)
+			return
 		}
+		clip.adHeight = mainHeight - visibleHeight - scaleDpiValue(clipExtraPadding, referenceDPI, currentDpi)
+		clip.dpi = currentDpi
+		known = true
 	}
 
-	cropHeight := clip.adHeight + clip.bottomInset + extraPadding
+	clip.adWindow = adWindow
+	cropHeight := clip.cropHeightAt(currentDpi)
 	visibleHeight := mainHeight - cropHeight
-	if visibleHeight < 1 {
+	if visibleHeight <= 1 {
+		clearSnapTarget(mainWindow)
 		return
 	}
 
-	if measured || winapi.IsWindowVisible(adWindow) {
+	if adVisible {
 		collapseAdWindow(adWindow)
 	}
 	if !winapi.IsWindow(mainWindow) || !winapi.IsWindowVisible(mainWindow) {
 		return
 	}
-	geometryChanged := clip.appliedWidth != mainWidth ||
-		clip.appliedHeight != mainHeight ||
-		clip.appliedCropHeight != cropHeight ||
-		clip.appliedDpi != currentDpi
+	zoomed := winapi.IsZoomed(mainWindow)
+	geometry := clipGeometry{visibleHeight, mainWidth, mainHeight, currentDpi, zoomed}
+	// The hook owns the latest region, but only a full pass changes the
+	// fallback style and NC policy on maximize/restore.
+	rgnChanged := previous.regionDirty || previous.clipGeometry != geometry || clip.appliedWidth == 0
+	zoomChanged := clip.appliedZoomed != zoomed
+	geometryChanged := rgnChanged || zoomChanged
 	delayedRefresh := clip.refreshTicks > 0
-	frameChanged := false
-	useDwmMargins := clip.dwmMarginsSupported == 1
-	if clip.dwmMarginsSupported == 0 || (clip.dwmMarginsSupported == 1 && geometryChanged) {
-		useDwmMargins = winapi.SetDwmBorderMargins(mainWindow, cropHeight)
-		if useDwmMargins {
-			clip.dwmMarginsSupported = 1
-		} else {
-			clip.dwmMarginsSupported = -1
-		}
-	}
-	if useDwmMargins {
-		if clip.styleChanged {
-			currentStyle := winapi.GetWindowStyle(mainWindow)
-			restoredStyle := clip.originalStyle | currentStyle&winapi.WindowStateStyles
-			winapi.SetWindowStyle(mainWindow, restoredStyle)
-			winapi.SetDwmCornerPreference(mainWindow, false)
-			clip.styleChanged = false
-			frameChanged = true
-		}
-	} else {
-		currentStyle := winapi.GetWindowStyle(mainWindow)
-		if !clip.styleChanged {
-			clip.originalStyle = currentStyle &^ winapi.WindowStateStyles
-		}
-		targetStyle := (clip.originalStyle | currentStyle&winapi.WindowStateStyles) &^ winapi.DwmFrameWindowStyles
-		if winapi.IsZoomed(mainWindow) {
-			targetStyle |= clip.originalStyle & winapi.DwmFrameWindowStyles
-		}
-		appliedStyle := currentStyle
-		if currentStyle != targetStyle && winapi.SetWindowStyle(mainWindow, targetStyle) {
-			appliedStyle = targetStyle
-			frameChanged = true
-		}
-		if appliedStyle == targetStyle {
-			styleChanged := targetStyle&winapi.DwmFrameWindowStyles != clip.originalStyle&winapi.DwmFrameWindowStyles
-			if clip.styleChanged != styleChanged {
-				winapi.SetDwmCornerPreference(mainWindow, styleChanged)
-				frameChanged = true
-			}
-			clip.styleChanged = styleChanged
-		}
+	frameChanged := clip.updateFrame(mainWindow, cropHeight, zoomed, geometryChanged)
+	if rgnChanged || frameChanged {
+		// Preserve the original frame even if the following refresh hides
+		// the window or applying the region fails. Retry on the next pass.
+		clip.appliedWidth = 0
+		windowClipMap[mainWindow] = clip
 	}
 
-	if frameChanged || delayedRefresh || (clip.dwmMarginsSupported == 1 && geometryChanged) {
+	refresh := frameChanged || (!clip.dwmMarginsUnavailable && geometryChanged)
+	if refresh || (!clip.dwmMarginsUnavailable && delayedRefresh) {
 		winapi.RefreshWindowFrame(mainWindow)
 	}
-	if geometryChanged || frameChanged {
+	if rgnChanged || frameChanged {
 		if !winapi.IsWindow(mainWindow) || !winapi.IsWindowVisible(mainWindow) {
 			return
 		}
-		cornerSize := scaleDpiValue(cornerDiameter, referenceDPI, currentDpi)
-		region := winapi.CreateRoundRectRgn(0, 0, mainWidth, visibleHeight, cornerSize, cornerSize)
-		if region == 0 {
+		// A live callback can finish during the Win32 calls above. Do not
+		// replace its newer region with a stale measurement from this pass.
+		snapMu.RLock()
+		latest := snapTargetMap[mainWindow]
+		snapMu.RUnlock()
+		if latest != previous && latest.clipGeometry != geometry {
 			return
 		}
-		if !winapi.SetWindowRgn(mainWindow, region, true) {
-			winapi.DeleteObject(region)
+		if (frameChanged || latest == previous || latest.regionDirty) && !geometry.applyRegion(mainWindow) {
 			return
 		}
 	}
-	if geometryChanged || frameChanged {
+	if refresh {
 		clip.refreshTicks = 2
 	}
-	if geometryChanged || frameChanged || delayedRefresh {
+	if refresh || delayedRefresh {
 		winapi.RedrawWindow(mainWindow)
 	}
 	if delayedRefresh {
@@ -378,9 +360,79 @@ func clipWindowForAd(mainWindow, adWindow windows.HWND) {
 	clip.appliedHeight = mainHeight
 	clip.appliedCropHeight = cropHeight
 	clip.appliedDpi = currentDpi
-	setSnapTarget(mainWindow, visibleHeight, mainWidth, mainHeight, currentDpi)
+	clip.appliedZoomed = zoomed
+	publishSnapTarget(mainWindow, previous, snapTarget{
+		clipGeometry: geometry, source: clip.cropSource, dwmMarginsUnavailable: clip.dwmMarginsUnavailable,
+	}, rgnChanged || frameChanged)
 	updateBottomSnap(mainWindow, &mainRect, visibleHeight, currentDpi, !known, &clip)
 	windowClipMap[mainWindow] = clip
+}
+
+func (clip *windowClip) updateFrame(hwnd windows.HWND, crop int32, zoomed, geometryChanged bool) bool {
+	if zoomed {
+		// Nonzero margins are invalid while maximized, even in-process.
+		if geometryChanged && !clip.dwmMarginsUnavailable {
+			clip.dwmMarginsUnavailable = !setDwmBorderMargins(hwnd, 0)
+		}
+		frameChanged := clip.fallbackActive
+		clip.restoreFallbackFrame(hwnd)
+		return frameChanged
+	}
+	if !clip.dwmMarginsUnavailable {
+		if !geometryChanged || setDwmBorderMargins(hwnd, crop) {
+			return false
+		}
+		// DWM can deny both setting and clearing margins across processes.
+		// Cache this for the lifetime of the clip, including maximize cycles.
+		clip.dwmMarginsUnavailable = true
+	}
+
+	style := winapi.GetWindowStyle(hwnd)
+	if !clip.fallbackActive {
+		clip.originalFrameStyle = style & winapi.DwmFrameWindowStyles
+		clip.originalCorner, _ = winapi.GetDwmCornerPreference(hwnd)
+		clip.fallbackActive = true
+	}
+	// Disabling NC rendering alone leaves a classic caption and resize frame.
+	target := style &^ winapi.DwmFrameWindowStyles
+	frameChanged := target != style && winapi.SetWindowStyle(hwnd, target)
+	if !geometryChanged && !frameChanged {
+		// Qt can request rounded corners again without resizing the window.
+		// Repair only the DWM attributes, without another SWP_FRAMECHANGED.
+		if corner, ok := winapi.GetDwmCornerPreference(hwnd); !ok || corner == winapi.DwmCornerDoNotRound {
+			return false
+		}
+	}
+	winapi.SetDwmNcRenderingDisabled(hwnd, true)
+	setDwmBorderColorNone(hwnd, true)
+	winapi.SetDwmCornerPreference(hwnd, true)
+	if !geometryChanged && !frameChanged {
+		// A change in NC rendering policy can also clear the window region.
+		var box winapi.Rect
+		return winapi.GetWindowRgnBox(hwnd, &box) < 2
+	}
+	return frameChanged
+}
+
+func (clip *windowClip) restoreFallbackFrame(hwnd windows.HWND) {
+	if !clip.fallbackActive {
+		return
+	}
+	style := winapi.GetWindowStyle(hwnd)
+	restored := style&^winapi.DwmFrameWindowStyles | clip.originalFrameStyle
+	if style != restored {
+		winapi.SetWindowStyle(hwnd, restored)
+	}
+	winapi.SetDwmNcRenderingDisabled(hwnd, false)
+	setDwmBorderColorNone(hwnd, false)
+	winapi.SetDwmCornerPreferenceValue(hwnd, clip.originalCorner)
+	clip.fallbackActive = false
+}
+
+// Scale the entire original crop once, avoiding drift across DPI changes.
+func (clip cropSource) cropHeightAt(dpi uint32) int32 {
+	padding := scaleDpiValue(clipExtraPadding, referenceDPI, clip.dpi)
+	return scaleDpiValue(clip.adHeight+clip.bottomInset+padding, clip.dpi, dpi)
 }
 
 // plausibleExistingClip validates that mainWindow carries a full-width top-aligned
@@ -393,59 +445,143 @@ func plausibleExistingClip(mainWindow windows.HWND, mainWidth, mainHeight int32)
 	if winapi.GetWindowRgnBox(mainWindow, &rgnBox) < 2 {
 		return 0, false
 	}
-	if rgnBox.Left != 0 || rgnBox.Top != 0 || rgnBox.Right < mainWidth-2 || rgnBox.Bottom <= 0 {
+	if rgnBox.Left != 0 || rgnBox.Top != 0 || rgnBox.Right < mainWidth-2 || rgnBox.Right > mainWidth ||
+		rgnBox.Bottom <= 0 || rgnBox.Bottom >= mainHeight-1 {
 		return 0, false
 	}
 	visibleHeight := rgnBox.Bottom + 1
 	crop := mainHeight - visibleHeight
-	if visibleHeight <= 1 || crop <= 0 || crop >= mainHeight/2 {
+	dpi := windowDPI(mainWindow)
+	if crop <= scaleDpiValue(clipExtraPadding, referenceDPI, dpi) ||
+		crop >= mainHeight/2 || crop > scaleDpiValue(maxAdoptedCropDIP, snapReferenceDPI, dpi) {
 		return 0, false
 	}
 	return visibleHeight, true
 }
 
-// snapExistingClippedWindow keeps bottom-edge magnetic snapping working even
-// when a previous abrupt exit already clipped mainWindow and collapsed its owned ad host.
-func snapExistingClippedWindow(mainWindow windows.HWND) {
-	var mainRect winapi.Rect
-	if !winapi.GetWindowRect(mainWindow, &mainRect) {
-		return
+func windowDPI(hwnd windows.HWND) uint32 {
+	if dpi := winapi.GetDpiForWindow(hwnd); dpi != 0 {
+		return dpi
 	}
-	mainWidth := mainRect.Right - mainRect.Left
-	mainHeight := mainRect.Bottom - mainRect.Top
-	visibleHeight, ok := plausibleExistingClip(mainWindow, mainWidth, mainHeight)
-	if !ok {
-		clearSnapTarget(mainWindow)
-		return
-	}
-	currentDpi := winapi.GetDpiForWindow(mainWindow)
-	if currentDpi == 0 {
-		currentDpi = snapReferenceDPI
-	}
-	clip := windowClipMap[mainWindow]
-	clip.appliedWidth = mainWidth
-	clip.appliedHeight = mainHeight
-	clip.appliedCropHeight = mainHeight - visibleHeight
-	clip.appliedDpi = currentDpi
-	setSnapTarget(mainWindow, visibleHeight, mainWidth, mainHeight, currentDpi)
-	updateBottomSnap(mainWindow, &mainRect, visibleHeight, currentDpi, false, &clip)
-	windowClipMap[mainWindow] = clip
+	return snapReferenceDPI
 }
 
-func setSnapTarget(mainWindow windows.HWND, visibleHeight, windowWidth, windowHeight int32, dpi uint32) {
-	snapMu.Lock()
-	snapTargetMap[mainWindow] = snapTarget{
-		visibleHeight: visibleHeight,
-		windowWidth:   windowWidth,
-		windowHeight:  windowHeight,
-		dpi:           dpi,
+func (g clipGeometry) applyRegion(hwnd windows.HWND) bool {
+	var cornerSize int32
+	if !g.zoomed {
+		cornerSize = scaleDpiValue(cornerDiameter, referenceDPI, g.dpi)
 	}
+	region := winapi.CreateRoundRectRgn(0, 0, g.windowWidth, g.visibleHeight, cornerSize, cornerSize)
+	if region == 0 {
+		return false
+	}
+	if !winapi.SetWindowRgn(hwnd, region, true) {
+		winapi.DeleteObject(region)
+		return false
+	}
+	return true
+}
+
+func publishSnapTarget(mainWindow windows.HWND, previous, target snapTarget, wroteRegion bool) {
+	snapMu.Lock()
+	current := snapTargetMap[mainWindow]
+	// A live resize may have completed while the pass was measuring the ad.
+	if current != previous {
+		// If both paths wrote different regions, let the next event or pass
+		// reconcile them. Neither lock covers the native calls themselves.
+		target.regionDirty = current.regionDirty || (wroteRegion && current.clipGeometry != target.clipGeometry)
+		target.clipGeometry = current.clipGeometry
+	}
+	if old := current.source.adWindow; old != target.source.adWindow {
+		if liveAdOwners[old] == mainWindow {
+			delete(liveAdOwners, old)
+		}
+		if target.source.adWindow != 0 {
+			liveAdOwners[target.source.adWindow] = mainWindow
+		}
+	}
+	snapTargetMap[mainWindow] = target
 	snapMu.Unlock()
 }
 
 func clearSnapTarget(mainWindow windows.HWND) {
 	snapMu.Lock()
+	if ad := snapTargetMap[mainWindow].source.adWindow; liveAdOwners[ad] == mainWindow {
+		delete(liveAdOwners, ad)
+	}
 	delete(snapTargetMap, mainWindow)
+	snapMu.Unlock()
+}
+
+// HandleLiveAdShow runs on the Per-Monitor V2 WinEvent thread.
+func HandleLiveAdShow(hwnd windows.HWND) {
+	snapMu.RLock()
+	owner := liveAdOwners[hwnd]
+	snapMu.RUnlock()
+	if owner != 0 {
+		collapseLiveAd(owner, hwnd)
+	}
+}
+
+func collapseLiveAd(owner, hwnd windows.HWND) {
+	// Ignore the location change generated by our own collapse, and never
+	// hide a window that has been reparented since the last discovery pass.
+	var rect winapi.Rect
+	if !winapi.IsWindowVisible(hwnd) && (!winapi.GetWindowRect(hwnd, &rect) ||
+		(rect.Left == rect.Right && rect.Top == rect.Bottom)) {
+		return
+	}
+	if belongsToMainWindow(owner, hwnd) {
+		collapseAdWindow(hwnd)
+	}
+}
+
+// HandleLiveLocationChange applies the region immediately on the WinEvent
+// thread. Discovery, frame style transitions and delayed paints stay in RemoveAds.
+func HandleLiveLocationChange(hwnd windows.HWND) {
+	snapMu.RLock()
+	target, ok := snapTargetMap[hwnd]
+	owner := liveAdOwners[hwnd]
+	snapMu.RUnlock()
+	if !ok {
+		if owner != 0 {
+			collapseLiveAd(owner, hwnd)
+		}
+		return
+	}
+	var rect winapi.Rect
+	if !winapi.GetWindowRect(hwnd, &rect) {
+		return
+	}
+	width, height := rect.Right-rect.Left, rect.Bottom-rect.Top
+	dpi, zoomed := windowDPI(hwnd), winapi.IsZoomed(hwnd)
+	if !target.regionDirty && width == target.windowWidth && height == target.windowHeight && dpi == target.dpi && zoomed == target.zoomed {
+		if !zoomed && isPrimaryMouseButtonDown() {
+			snapLiveBottom(hwnd, target, rect)
+		}
+		return
+	}
+	crop := target.source.cropHeightAt(dpi)
+	if width < 1 || height-crop <= 1 {
+		return
+	}
+	geometry := clipGeometry{height - crop, width, height, dpi, zoomed}
+	if !geometry.applyRegion(hwnd) {
+		return
+	}
+	if !target.dwmMarginsUnavailable && !zoomed {
+		setDwmBorderMargins(hwnd, crop)
+	}
+	snapMu.Lock()
+	if current, exists := snapTargetMap[hwnd]; exists {
+		if current == target {
+			current.clipGeometry = geometry
+			current.regionDirty = false
+		} else if current.clipGeometry != geometry {
+			current.regionDirty = true
+		}
+		snapTargetMap[hwnd] = current
+	}
 	snapMu.Unlock()
 }
 
@@ -476,7 +612,7 @@ func SnapLiveBottom(mainWindow windows.HWND) {
 	snapMu.RLock()
 	target, ok := snapTargetMap[mainWindow]
 	snapMu.RUnlock()
-	if !ok || target.visibleHeight <= 1 {
+	if !ok || target.regionDirty || target.visibleHeight <= 1 {
 		return
 	}
 	if !isPrimaryMouseButtonDown() || winapi.IsZoomed(mainWindow) {
@@ -491,6 +627,10 @@ func SnapLiveBottom(mainWindow windows.HWND) {
 	if mainRect.Right-mainRect.Left != target.windowWidth || mainRect.Bottom-mainRect.Top != target.windowHeight {
 		return
 	}
+	snapLiveBottom(mainWindow, target, mainRect)
+}
+
+func snapLiveBottom(mainWindow windows.HWND, target snapTarget, mainRect winapi.Rect) {
 	workArea, ok := winapi.GetMonitorWorkArea(mainWindow)
 	if !ok {
 		return
@@ -649,14 +789,8 @@ func scaleDpiValue(value int32, fromDpi, toDpi uint32) int32 {
 }
 
 func collapseAdWindow(adWindow windows.HWND) {
-	if !winapi.IsWindow(adWindow) {
-		return
-	}
-	winapi.ShowWindow(adWindow, winapi.SwHide)
-	if !winapi.IsWindow(adWindow) {
-		return
-	}
-	flags := uint32(winapi.SwpNomove | winapi.SwpNozorder | winapi.SwpNoactivate)
+	// Hide and resize together to avoid two synchronous calls into Qt.
+	flags := uint32(winapi.SwpNomove | winapi.SwpNozorder | winapi.SwpNoactivate | winapi.SwpHidewindow)
 	winapi.SetWindowPos(adWindow, 0, 0, 0, 0, 0, flags)
 }
 
@@ -666,14 +800,11 @@ func clearWindowClip(mainWindow windows.HWND) {
 		return
 	}
 	clip, known := windowClipMap[mainWindow]
-	if known && clip.styleChanged {
-		currentStyle := winapi.GetWindowStyle(mainWindow)
-		restoredStyle := clip.originalStyle | currentStyle&winapi.WindowStateStyles
-		winapi.SetWindowStyle(mainWindow, restoredStyle)
-	}
+	clip.restoreFallbackFrame(mainWindow)
 	winapi.SetWindowRgn(mainWindow, 0, true)
-	winapi.SetDwmBorderMargins(mainWindow, 0)
-	winapi.SetDwmCornerPreference(mainWindow, false)
+	if !clip.dwmMarginsUnavailable {
+		setDwmBorderMargins(mainWindow, 0)
+	}
 	if known && clip.appliedCropHeight > 0 && !winapi.IsZoomed(mainWindow) {
 		var mainRect winapi.Rect
 		if winapi.GetWindowRect(mainWindow, &mainRect) {
@@ -709,12 +840,15 @@ func restoreAdWindow(mainWindow windows.HWND, clip windowClip) {
 	if width < 1 {
 		width = clip.appliedWidth
 	}
-	pos := winapi.Point{X: mainRect.Left, Y: mainRect.Bottom - clip.bottomInset - clip.adHeight}
+	dpi := winapi.GetDpiForWindow(mainWindow)
+	height := scaleDpiValue(clip.adHeight, clip.dpi, dpi)
+	inset := scaleDpiValue(clip.bottomInset, clip.dpi, dpi)
+	pos := winapi.Point{X: mainRect.Left, Y: mainRect.Bottom - inset - height}
 	if winapi.GetWindowStyle(clip.adWindow)&winapi.WsChild != 0 {
 		winapi.ScreenToClient(winapi.GetParent(clip.adWindow), &pos)
 	}
 	flags := uint32(winapi.SwpNozorder | winapi.SwpNoactivate)
-	winapi.SetWindowPos(clip.adWindow, 0, pos.X, pos.Y, width, clip.adHeight, flags)
+	winapi.SetWindowPos(clip.adWindow, 0, pos.X, pos.Y, width, height, flags)
 	winapi.ShowWindow(clip.adWindow, winapi.SwShowNA)
 }
 

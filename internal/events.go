@@ -30,8 +30,11 @@ var winEventCallback = syscall.NewCallback(func(_, event, hwnd, idObject, _, _, 
 		return 0
 	}
 	if uint32(event) == winapi.EventObjectLocationchange {
-		beta.SnapLiveBottom(windows.HWND(hwnd))
+		beta.HandleLiveLocationChange(windows.HWND(hwnd))
 	} else {
+		if uint32(event) == winapi.EventObjectShow {
+			beta.HandleLiveAdShow(windows.HWND(hwnd))
+		}
 		discoveryDirty.Store(true)
 	}
 	select {
