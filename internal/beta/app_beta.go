@@ -447,10 +447,21 @@ func plausibleExistingClip(mainWindow windows.HWND, mainWidth, mainHeight int32)
 		return 0, false
 	}
 	if rgnBox.Left != 0 || rgnBox.Top != 0 || rgnBox.Right < mainWidth-2 || rgnBox.Right > mainWidth ||
-		rgnBox.Bottom <= 0 || rgnBox.Bottom >= mainHeight-1 {
+		rgnBox.Bottom <= 0 || rgnBox.Bottom > mainHeight {
 		return 0, false
 	}
 	visibleHeight := rgnBox.Bottom + 1
+	if visibleHeight > mainHeight {
+		visibleHeight = mainHeight
+	}
+	// If DWMWA_BORDER_MARGINS was active with a slightly taller click-through
+	// grab region, prefer the tighter visible DWM frame bottom to avoid drift.
+	var mainRect, extBounds winapi.Rect
+	if winapi.GetWindowRect(mainWindow, &mainRect) && winapi.GetDwmExtendedFrameBounds(mainWindow, &extBounds) {
+		if extVisible := extBounds.Bottom - mainRect.Top; extVisible > 1 && extVisible < visibleHeight {
+			visibleHeight = extVisible
+		}
+	}
 	crop := mainHeight - visibleHeight
 	dpi := windowDPI(mainWindow)
 	if crop <= scaleDpiValue(clipExtraPadding, referenceDPI, dpi) ||

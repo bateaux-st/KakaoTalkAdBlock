@@ -880,3 +880,44 @@ func TestComputeLiveBottomSnapTop(t *testing.T) {
 		})
 	}
 }
+
+func TestPlausibleExistingClipPrefersTighterDwmFrame(t *testing.T) {
+	if windows.RtlGetVersion().BuildNumber < 26100 {
+		t.Skip("DWMWA_BORDER_MARGINS requires Windows 11 build 26100+")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer winapi.RestoreThreadDpiAwareness(winapi.EnableThreadPerMonitorV2DpiAwareness())
+
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	cls, _ := syscall.UTF16PtrFromString("STATIC")
+	pos := int32(-30000)
+	h, _, err := user32.NewProc("CreateWindowExW").Call(0x08000080, uintptr(unsafe.Pointer(cls)), 0,
+		0x90000000, uintptr(pos), uintptr(pos), 500, 800, 0, 0, 0, 0)
+	if h == 0 {
+		t.Fatalf("CreateWindowExW: %v", err)
+	}
+	defer user32.NewProc("DestroyWindow").Call(h)
+	hwnd := windows.HWND(h)
+
+	const crop int32 = 130
+	const grab int32 = 8
+	if !winapi.SetDwmBorderMargins(hwnd, crop) {
+		t.Skip("SetDwmBorderMargins not supported on this build")
+	}
+	winapi.RefreshWindowFrame(hwnd)
+
+	// Simulate a taller click-through rect region (+grab below DWM border).
+	rgn := winapi.CreateRoundRectRgn(0, 0, 500, 800-crop+grab, 0, 0)
+	if rgn == 0 || !winapi.SetWindowRgn(hwnd, rgn, true) {
+		winapi.DeleteObject(rgn)
+		t.Fatal("SetWindowRgn failed")
+	}
+	gotVisible, ok := plausibleExistingClip(hwnd, 500, 800)
+	if !ok {
+		t.Fatal("plausibleExistingClip returned false, want true")
+	}
+	if want := int32(800 - crop); gotVisible != want {
+		t.Errorf("plausibleExistingClip() = %d, want %d (must not drift by +%d grab)", gotVisible, want, grab)
+	}
+}
