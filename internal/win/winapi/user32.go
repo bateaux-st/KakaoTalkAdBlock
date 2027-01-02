@@ -33,6 +33,7 @@ var (
 	sendMessage                  = user32.NewProc("SendMessageW")
 	getWindowThreadProcessId     = user32.NewProc("GetWindowThreadProcessId")
 	setWindowRgn                 = user32.NewProc("SetWindowRgn")
+	getWindowRgnBox              = user32.NewProc("GetWindowRgnBox")
 	redrawWindow                 = user32.NewProc("RedrawWindow")
 	setThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
 	setWinEventHook              = user32.NewProc("SetWinEventHook")
@@ -40,7 +41,19 @@ var (
 	getMessage                   = user32.NewProc("GetMessageW")
 	peekMessage                  = user32.NewProc("PeekMessageW")
 	postThreadMessage            = user32.NewProc("PostThreadMessageW")
+	monitorFromWindow            = user32.NewProc("MonitorFromWindow")
+	getMonitorInfo               = user32.NewProc("GetMonitorInfoW")
+	getAsyncKeyState             = user32.NewProc("GetAsyncKeyState")
+	getSystemMetrics             = user32.NewProc("GetSystemMetrics")
+	screenToClient               = user32.NewProc("ScreenToClient")
 )
+
+type MonitorInfo struct {
+	CbSize    uint32
+	RcMonitor Rect
+	RcWork    Rect
+	DwFlags   uint32
+}
 
 type Point struct {
 	X int32
@@ -227,5 +240,39 @@ func PeekMessage(msg *Msg, hWnd windows.HWND, filterMin, filterMax, removeMsg ui
 
 func PostThreadMessage(threadId, msg uint32, wParam, lParam uintptr) bool {
 	r, _, _ := syscall.SyscallN(postThreadMessage.Addr(), uintptr(threadId), uintptr(msg), wParam, lParam)
+	return r != 0
+}
+
+func GetWindowRgnBox(hWnd windows.HWND, lpRect *Rect) int32 {
+	r, _, _ := syscall.SyscallN(getWindowRgnBox.Addr(), uintptr(hWnd), uintptr(unsafe.Pointer(lpRect)))
+	return int32(r)
+}
+
+func GetMonitorWorkArea(hWnd windows.HWND) (Rect, bool) {
+	mon, _, _ := syscall.SyscallN(monitorFromWindow.Addr(), uintptr(hWnd), MonitorDefaulttonearest)
+	if mon == 0 {
+		return Rect{}, false
+	}
+	var info MonitorInfo
+	info.CbSize = uint32(unsafe.Sizeof(info))
+	r, _, _ := syscall.SyscallN(getMonitorInfo.Addr(), mon, uintptr(unsafe.Pointer(&info)))
+	if r == 0 {
+		return Rect{}, false
+	}
+	return info.RcWork, true
+}
+
+func IsPrimaryMouseButtonDown() bool {
+	vk := uintptr(VkLbutton)
+	if swapped, _, _ := syscall.SyscallN(getSystemMetrics.Addr(), SmSwapbutton); swapped != 0 {
+		vk = uintptr(VkRbutton)
+	}
+	r, _, _ := syscall.SyscallN(getAsyncKeyState.Addr(), vk)
+	return int16(r) < 0
+}
+
+// ScreenToClient converts pt in place from screen to client coordinates.
+func ScreenToClient(hWnd windows.HWND, pt *Point) bool {
+	r, _, _ := syscall.SyscallN(screenToClient.Addr(), uintptr(hWnd), uintptr(unsafe.Pointer(pt)))
 	return r != 0
 }
